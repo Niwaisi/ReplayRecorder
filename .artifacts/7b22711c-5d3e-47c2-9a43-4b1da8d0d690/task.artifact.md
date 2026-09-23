@@ -1,4 +1,3 @@
 - [x] Add dependencies to `app/build.gradle`
-- [x] Set application theme in `AndroidManifest.xml`
-- [x] Upgrade AGP to 8.6.0 to support newer libraries
-- [x] Verify build with `./gradlew :app:assembleDebug`
+- [x] Apply theme in `AndroidManifest.xml`
+- [x] Verify build

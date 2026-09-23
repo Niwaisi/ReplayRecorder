@@ -62,10 +62,22 @@ Android向け「リプレイバッファ」機能付き画面収録アプリの�
 
 選択肢自体を増やしたい場合は `app/src/main/res/values/arrays.xml` の各配列に項目を追加し、画質プリセットの詳細値(長辺px・ビットレート)を変えたい場合は `ScreenRecordService.kt` 内の `qualityPreset()` 関数を編集してください。
 
-## その他の固定パラメータ(`ScreenRecordService.kt` 内 `companion object`)
+## メモリ使用量の安全対策
+
+「画質×フレームレート×録画時間」の組み合わせによっては、リプレイバッファがメモリを使い切ってOutOfMemoryでクラッシュすることがあります(例: 高画質1920px/16Mbps × 60fps × 120秒 ≒ 240MB)。
+
+これを防ぐため、以下の対策を入れています。
+
+- **`FrameRingBuffer`の合計バイト数上限**(`ScreenRecordService.kt`内`MAX_BUFFER_BYTES`、既定150MB): 指定した録画時間よりも、この合計サイズ上限が優先されます。上限に達すると、設定した秒数分より短い範囲しか保持できなくなりますが、クラッシュは防げます(ログに警告が出ます)
+- **`android:largeHeap="true"`**: アプリが使えるヒープの上限自体を増やし、余裕を持たせています
+
+高画質・長時間・高フレームレートを組み合わせたい場合は、`MAX_BUFFER_BYTES`の値を増やすこともできますが、端末のメモリに応じてクラッシュしやすくなる点にご注意ください。
+
+## 調整できるパラメータ(`ScreenRecordService.java` 内)
 
 | 定数 | 内容 |
 |---|---|
+| `MAX_BUFFER_BYTES` | リングバッファが実際に使うメモリの安全上限(既定150MB) |
 | `VIDEO_I_FRAME_INTERVAL` | キーフレーム間隔(短くすると保存開始点の精度が上がるがファイルサイズ増) |
 | `AUDIO_BITRATE` / `AUDIO_SAMPLE_RATE` | 内部音声のビットレート・サンプルレート |
 

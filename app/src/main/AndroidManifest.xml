@@ -12,8 +12,8 @@
         android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
-        android:supportsRtl="true"
-        android:theme="@style/Theme.ReplayRecorderJava">
+        android:largeHeap="true"
+        android:supportsRtl="true">
 
         <activity
             android:name=".MainActivity"
@@ -28,6 +28,17 @@
             android:name=".ScreenRecordService"
             android:foregroundServiceType="mediaProjection"
             android:exported="false" />
+
+        <!-- ログファイルを他アプリ(メールやチャットなど)に共有するためのFileProvider -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
     </application>
 </manifest>

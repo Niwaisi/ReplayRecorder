@@ -6,6 +6,7 @@
         <item>60秒</item>
         <item>90秒</item>
         <item>120秒</item>
+        <item>150秒</item>
         <item>180秒</item>
         <item>300秒</item>
     </string-array>
@@ -14,6 +15,7 @@
         <item>60</item>
         <item>90</item>
         <item>120</item>
+        <item>150</item>
         <item>180</item>
         <item>300</item>
     </integer-array>
@@ -22,13 +24,11 @@
         <item>15fps(データ量小)</item>
         <item>30fps(標準)</item>
         <item>60fps(データ量大・端末により非対応)</item>
-        <item>120fps</item>
     </string-array>
     <integer-array name="frame_rate_values">
         <item>15</item>
         <item>30</item>
         <item>60</item>
-        <item>120</item>
     </integer-array>
 
     <string-array name="quality_labels">

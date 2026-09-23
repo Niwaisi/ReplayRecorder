@@ -46,7 +46,6 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
             android:text="録画時間(リプレイバッファの長さ)" />
-
         <Spinner
             android:id="@+id/bufferDurationSpinner"
             android:layout_width="match_parent"
@@ -95,6 +94,20 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
             android:text="停止" />
+
+        <Button
+            android:id="@+id/shareLogButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:text="ログを共有" />
+
+        <Button
+            android:id="@+id/clearLogButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="ログをクリア" />
 
     </LinearLayout>
 </ScrollView>

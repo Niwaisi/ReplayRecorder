@@ -20,7 +20,9 @@ import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.Nullable;
 import androidx.core.content.ContextCompat;
+import androidx.core.content.FileProvider;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -82,6 +84,7 @@ public class MainActivity extends ComponentActivity {
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        AppLogger.init(getApplicationContext());
         setContentView(R.layout.activity_main);
 
         statusText = findViewById(R.id.statusText);
@@ -108,6 +111,30 @@ public class MainActivity extends ComponentActivity {
             sendServiceAction(ScreenRecordService.ACTION_STOP);
             statusText.setText("停止しました");
         });
+        findViewById(R.id.shareLogButton).setOnClickListener(v -> shareLogFile());
+        findViewById(R.id.clearLogButton).setOnClickListener(v -> {
+            AppLogger.clear();
+            Toast.makeText(this, "ログをクリアしました", Toast.LENGTH_SHORT).show();
+        });
+    }
+
+    // ---------------------------------------------------------------------
+    // ログファイルの共有
+    // ---------------------------------------------------------------------
+
+    private void shareLogFile() {
+        File logFile = AppLogger.getLogFile();
+        if (logFile == null || !logFile.exists() || logFile.length() == 0) {
+            Toast.makeText(this, "ログファイルがまだありません", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", logFile);
+        Intent intent = new Intent(Intent.ACTION_SEND);
+        intent.setType("text/plain");
+        intent.putExtra(Intent.EXTRA_STREAM, uri);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        startActivity(Intent.createChooser(intent, "ログを共有"));
     }
 
     // ---------------------------------------------------------------------
