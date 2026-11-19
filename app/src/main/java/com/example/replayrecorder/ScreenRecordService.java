@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
@@ -30,7 +31,6 @@ import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
 import android.util.DisplayMetrics;
-import android.util.Log;
 import android.util.Pair;
 import android.view.Surface;
 
@@ -66,6 +66,11 @@ public class ScreenRecordService extends Service {
     private static final int AUDIO_SAMPLE_RATE = 44100;
     private static final int AUDIO_BITRATE = 128_000;
     private static final int AUDIO_CHANNEL_COUNT = 2;
+
+    // リングバッファが実際に使うメモリの安全上限。
+    // 端末のヒープ上限を超えてOutOfMemoryになるのを防ぐため、
+    // 「録画時間×ビットレート」がどんなに大きい設定でもこれ以上は保持しない。
+    private static final long MAX_BUFFER_BYTES = 1024L * 1024 * 1024; // 1GiB ≒ 1.074GB
 
     /** 画質レベル(0=低 1=標準 2=高) -> (長辺の上限px, ビットレート) */
     private static Pair<Integer, Integer> qualityPreset(int level) {
@@ -107,7 +112,7 @@ public class ScreenRecordService extends Service {
     private final MediaProjection.Callback projectionCallback = new MediaProjection.Callback() {
         @Override
         public void onStop() {
-            Log.i(TAG, "MediaProjection stopped by system");
+            AppLogger.i(TAG, "MediaProjection stopped by system");
             stopSelfCleanly();
         }
     };
@@ -121,6 +126,7 @@ public class ScreenRecordService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        AppLogger.init(getApplicationContext());
         createNotificationChannel();
     }
 
@@ -153,7 +159,7 @@ public class ScreenRecordService extends Service {
         int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED);
         Intent resultData = intent.getParcelableExtra(EXTRA_RESULT_DATA);
         if (resultData == null || resultCode != Activity.RESULT_OK) {
-            Log.e(TAG, "MediaProjectionの許可データがありません");
+            AppLogger.e(TAG, "MediaProjectionの許可データがありません");
             stopSelf();
             return;
         }
@@ -190,9 +196,9 @@ public class ScreenRecordService extends Service {
         maxDimension = preset.first;
         videoBitrate = preset.second;
 
-        ringBuffer = new FrameRingBuffer(bufferSeconds * 1_000_000L);
+        ringBuffer = new FrameRingBuffer(bufferSeconds * 1_000_000L, MAX_BUFFER_BYTES);
 
-        Log.i(TAG, "設定: buffer=" + bufferSeconds + "s, fps=" + videoFrameRate
+        AppLogger.i(TAG, "設定: buffer=" + bufferSeconds + "s, fps=" + videoFrameRate
                 + ", maxDimension=" + maxDimension + ", bitrate=" + videoBitrate);
     }
 
@@ -233,7 +239,7 @@ public class ScreenRecordService extends Service {
         try {
             videoEncoder = MediaCodec.createEncoderByType(VIDEO_MIME);
         } catch (IOException e) {
-            Log.e(TAG, "映像エンコーダーの作成に失敗しました", e);
+            AppLogger.e(TAG, "映像エンコーダーの作成に失敗しました", e);
             return;
         }
 
@@ -256,7 +262,7 @@ public class ScreenRecordService extends Service {
 
             @Override
             public void onError(MediaCodec codec, MediaCodec.CodecException e) {
-                Log.e(TAG, "video encoder error", e);
+                AppLogger.e(TAG, "video encoder error", e);
             }
 
             @Override
@@ -280,7 +286,7 @@ public class ScreenRecordService extends Service {
         try {
             audioEncoder = MediaCodec.createEncoderByType(AUDIO_MIME);
         } catch (IOException e) {
-            Log.e(TAG, "音声エンコーダーの作成に失敗しました", e);
+            AppLogger.e(TAG, "音声エンコーダーの作成に失敗しました", e);
             return;
         }
 
@@ -318,7 +324,7 @@ public class ScreenRecordService extends Service {
 
             @Override
             public void onError(MediaCodec codec, MediaCodec.CodecException e) {
-                Log.e(TAG, "audio encoder error", e);
+                AppLogger.e(TAG, "audio encoder error", e);
             }
 
             @Override
@@ -385,14 +391,14 @@ public class ScreenRecordService extends Service {
 
     private void handleSaveReplay() {
         if (encoderHandler == null) {
-            Log.w(TAG, "録画が開始されていません");
+            AppLogger.w(TAG, "録画が開始されていません");
             return;
         }
         encoderHandler.post(() -> {
             try {
                 writeReplayToFile();
             } catch (Exception e) {
-                Log.e(TAG, "リプレイの保存に失敗しました", e);
+                AppLogger.e(TAG, "リプレイの保存に失敗しました", e);
             }
         });
     }
@@ -400,13 +406,13 @@ public class ScreenRecordService extends Service {
     private void writeReplayToFile() throws IOException {
         MediaFormat vFormat = videoFormat;
         if (vFormat == null) {
-            Log.w(TAG, "映像フォーマットが未確定のため保存できません(数秒待ってから再試行してください)");
+            AppLogger.w(TAG, "映像フォーマットが未確定のため保存できません(数秒待ってから再試行してください)");
             return;
         }
 
         List<EncodedFrame> snapshot = ringBuffer.snapshot();
         if (snapshot.isEmpty()) {
-            Log.w(TAG, "バッファが空です");
+            AppLogger.w(TAG, "バッファが空です");
             return;
         }
 
@@ -421,7 +427,7 @@ public class ScreenRecordService extends Service {
             }
         }
         if (firstKeyFrameIndex == -1) {
-            Log.w(TAG, "キーフレームが見つかりません");
+            AppLogger.w(TAG, "キーフレームが見つかりません");
             return;
         }
 
@@ -456,7 +462,7 @@ public class ScreenRecordService extends Service {
                 muxer = new MediaMuxer(pfd.getFileDescriptor(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
                 savedLocationDescription = fileName;
             } catch (Exception e) {
-                Log.e(TAG, "指定フォルダへの保存に失敗したため、アプリ専用フォルダに保存します", e);
+                AppLogger.e(TAG, "指定フォルダへの保存に失敗したため、アプリ専用フォルダに保存します", e);
                 if (pfd != null) {
                     pfd.close();
                     pfd = null;
@@ -500,7 +506,7 @@ public class ScreenRecordService extends Service {
             pfd.close();
         }
 
-        Log.i(TAG, "リプレイを保存しました: " + savedLocationDescription);
+        AppLogger.i(TAG, "リプレイを保存しました: " + savedLocationDescription);
         notifySaved(savedLocationDescription);
     }
 
@@ -548,7 +554,7 @@ public class ScreenRecordService extends Service {
                 encoderThread.quitSafely();
             }
         } catch (Exception e) {
-            Log.e(TAG, "停止処理でエラー", e);
+            AppLogger.e(TAG, "停止処理でエラー", e);
         } finally {
             virtualDisplay = null;
             videoEncoder = null;
@@ -586,12 +592,34 @@ public class ScreenRecordService extends Service {
         }
     }
 
+    /** 通知のボタンから、このサービスに保存/停止の指示を送るためのPendingIntent */
+    private PendingIntent buildServiceActionIntent(String action, int requestCode) {
+        Intent intent = new Intent(this, ScreenRecordService.class);
+        intent.setAction(action);
+        // サービスは既にフォアグラウンドで動作中なので getService で十分
+        return PendingIntent.getService(
+                this, requestCode, intent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
     private Notification buildNotification(String text) {
+        // 通知本体をタップしたらアプリ画面を開く
+        Intent openAppIntent = new Intent(this, MainActivity.class);
+        openAppIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent openAppPendingIntent = PendingIntent.getActivity(
+                this, 0, openAppIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
         return new NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
                 .setContentTitle("ReplayRecorder")
                 .setContentText(text)
                 .setSmallIcon(android.R.drawable.ic_menu_camera)
+                .setContentIntent(openAppPendingIntent)
                 .setOngoing(true)
+                .addAction(android.R.drawable.ic_menu_save, "保存",
+                        buildServiceActionIntent(ACTION_SAVE_REPLAY, 1))
+                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "停止",
+                        buildServiceActionIntent(ACTION_STOP, 2))
                 .build();
     }
 }

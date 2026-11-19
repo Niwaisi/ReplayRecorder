@@ -6,26 +6,26 @@
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:orientation="vertical"
         android:gravity="center"
+        android:orientation="vertical"
         android:padding="24dp">
 
         <TextView
             android:id="@+id/statusText"
             android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
+            android:layout_height="31dp"
+            android:layout_marginBottom="16dp"
             android:text="録画停止中"
-            android:textSize="16sp"
-            android:layout_marginBottom="16dp" />
+            android:textSize="16sp" />
 
         <TextView
             android:id="@+id/folderText"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="保存先: 未選択(アプリ専用フォルダに保存されます)"
-            android:textSize="12sp"
+            android:layout_height="34dp"
+            android:layout_marginBottom="24dp"
             android:gravity="center"
-            android:layout_marginBottom="24dp" />
+            android:text="保存先: 未選択(アプリ専用フォルダに保存されます)"
+            android:textSize="12sp" />
 
         <Button
             android:id="@+id/selectFolderButton"
@@ -58,6 +58,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
             android:text="フレームレート" />
+
         <Spinner
             android:id="@+id/frameRateSpinner"
             android:layout_width="match_parent"
@@ -69,6 +70,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
             android:text="画質" />
+
         <Spinner
             android:id="@+id/qualitySpinner"
             android:layout_width="match_parent"
@@ -80,6 +82,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="24dp"
+            android:rotationX="4"
             android:text="リプレイバッファ録画開始" />
 
         <Button
@@ -95,6 +98,20 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
             android:text="停止" />
+
+        <Button
+            android:id="@+id/shareLogButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:text="ログを共有" />
+
+        <Button
+            android:id="@+id/clearLogButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="ログをクリア" />
 
     </LinearLayout>
 </ScrollView>
