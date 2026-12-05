@@ -26,18 +26,6 @@
         <item>300</item>
     </integer-array>
 
-    <string-array name="frame_rate_labels">
-        <item>15fps</item>
-        <item>30fps</item>
-        <item>60fps</item>
-        <item>120fps</item>
-    </string-array>
-    <integer-array name="frame_rate_values">
-        <item>15</item>
-        <item>30</item>
-        <item>60</item>
-        <item>120</item>
-    </integer-array>
 
     <string-array name="quality_labels">
         <item>低画質(854px/4Mbps)</item>

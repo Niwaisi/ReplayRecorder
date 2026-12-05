@@ -1,6 +1,8 @@
 package com.example.replayrecorder;
 
 import android.Manifest;
+import android.app.ActivityManager;
+import android.app.ApplicationExitInfo;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -24,6 +26,7 @@ import androidx.core.content.FileProvider;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 
 public class MainActivity extends ComponentActivity {
@@ -33,11 +36,9 @@ public class MainActivity extends ComponentActivity {
     private MediaProjectionManager projectionManager;
 
     private Spinner bufferDurationSpinner;
-    private Spinner frameRateSpinner;
     private Spinner qualitySpinner;
 
     private int[] bufferDurationValues;
-    private int[] frameRateValues;
 
     private final ActivityResultLauncher<Intent> screenCaptureLauncher =
             registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
@@ -85,6 +86,7 @@ public class MainActivity extends ComponentActivity {
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         AppLogger.init(getApplicationContext());
+        logPreviousExitReasons();
         setContentView(R.layout.activity_main);
 
         statusText = findViewById(R.id.statusText);
@@ -92,11 +94,9 @@ public class MainActivity extends ComponentActivity {
         projectionManager = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
 
         bufferDurationSpinner = findViewById(R.id.bufferDurationSpinner);
-        frameRateSpinner = findViewById(R.id.frameRateSpinner);
         qualitySpinner = findViewById(R.id.qualitySpinner);
 
         bufferDurationValues = getResources().getIntArray(R.array.buffer_duration_values);
-        frameRateValues = getResources().getIntArray(R.array.frame_rate_values);
 
         restoreFolderText();
         setupSettingsSpinners();
@@ -138,18 +138,16 @@ public class MainActivity extends ComponentActivity {
     }
 
     // ---------------------------------------------------------------------
-    // 録画設定(録画時間・フレームレート・画質)
+    // 録画設定(録画時間・画質)
     // ---------------------------------------------------------------------
 
     private void setupSettingsSpinners() {
         SharedPreferences prefs = getSharedPreferences(Prefs.NAME, MODE_PRIVATE);
 
         int savedBufferSeconds = prefs.getInt(Prefs.KEY_BUFFER_SECONDS, Prefs.DEFAULT_BUFFER_SECONDS);
-        int savedFrameRate = prefs.getInt(Prefs.KEY_FRAME_RATE, Prefs.DEFAULT_FRAME_RATE);
         int savedQualityLevel = prefs.getInt(Prefs.KEY_QUALITY_LEVEL, Prefs.DEFAULT_QUALITY_LEVEL);
 
         bufferDurationSpinner.setSelection(Math.max(0, indexOf(bufferDurationValues, savedBufferSeconds)));
-        frameRateSpinner.setSelection(Math.max(0, indexOf(frameRateValues, savedFrameRate)));
         qualitySpinner.setSelection(Math.min(2, Math.max(0, savedQualityLevel)));
 
         bufferDurationSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
@@ -163,16 +161,6 @@ public class MainActivity extends ComponentActivity {
             }
         });
 
-        frameRateSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override
-            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                prefs.edit().putInt(Prefs.KEY_FRAME_RATE, frameRateValues[position]).apply();
-            }
-
-            @Override
-            public void onNothingSelected(AdapterView<?> parent) {
-            }
-        });
 
         qualitySpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
@@ -250,12 +238,65 @@ public class MainActivity extends ComponentActivity {
 
         int bufferSeconds = getSharedPreferences(Prefs.NAME, MODE_PRIVATE)
                 .getInt(Prefs.KEY_BUFFER_SECONDS, Prefs.DEFAULT_BUFFER_SECONDS);
-        statusText.setText("リプレイバッファ録画中…(直近" + bufferSeconds + "秒分を記録中)");
+        statusText.setText("リプレイバッファ録画中…(直近" + bufferSeconds + "秒を常時保持)");
     }
 
     private void sendServiceAction(String action) {
         Intent intent = new Intent(this, ScreenRecordService.class);
         intent.setAction(action);
-        ContextCompat.startForegroundService(this, intent);
+        // 保存・停止は録画中のサービスへの指示なので startService で十分。
+        // startForegroundService を使うと、録画していない時に押すと
+        // 「5秒以内に startForeground が呼ばれなかった」としてアプリが強制終了される。
+        startService(intent);
+    }
+    // ---------------------------------------------------------------------
+    // 前回のプロセス終了理由(システムに止められた原因の調査用)
+    // ---------------------------------------------------------------------
+
+    /**
+     * Android 11以降、OSが「なぜアプリのプロセスを終了させたか」を記録している。
+     * まだログに出していない分だけをログファイルに書き出す。
+     */
+    private void logPreviousExitReasons() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
+        try {
+            ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            List<ApplicationExitInfo> infos = am.getHistoricalProcessExitReasons(getPackageName(), 0, 5);
+            SharedPreferences prefs = getSharedPreferences(Prefs.NAME, MODE_PRIVATE);
+            long lastLogged = prefs.getLong(Prefs.KEY_LAST_EXIT_LOGGED_TS, 0L);
+            long newest = lastLogged;
+            for (ApplicationExitInfo info : infos) {
+                if (info.getTimestamp() <= lastLogged) continue;
+                AppLogger.i("ExitInfo", "前回のプロセス終了: reason=" + exitReasonName(info.getReason())
+                        + ", time=" + new Date(info.getTimestamp())
+                        + ", rss=" + (info.getRss() / 1024) + "MB"
+                        + ", desc=" + info.getDescription());
+                newest = Math.max(newest, info.getTimestamp());
+            }
+            if (newest > lastLogged) {
+                prefs.edit().putLong(Prefs.KEY_LAST_EXIT_LOGGED_TS, newest).apply();
+            }
+        } catch (Exception e) {
+            AppLogger.e("ExitInfo", "終了理由の取得に失敗しました", e);
+        }
+    }
+
+    private static String exitReasonName(int reason) {
+        switch (reason) {
+            case ApplicationExitInfo.REASON_EXIT_SELF: return "EXIT_SELF(アプリ自身が終了)";
+            case ApplicationExitInfo.REASON_SIGNALED: return "SIGNALED(シグナルで終了)";
+            case ApplicationExitInfo.REASON_LOW_MEMORY: return "LOW_MEMORY(メモリ不足でOSが終了)";
+            case ApplicationExitInfo.REASON_CRASH: return "CRASH(例外でクラッシュ)";
+            case ApplicationExitInfo.REASON_CRASH_NATIVE: return "CRASH_NATIVE(ネイティブクラッシュ)";
+            case ApplicationExitInfo.REASON_ANR: return "ANR(応答なし)";
+            case ApplicationExitInfo.REASON_INITIALIZATION_FAILURE: return "INITIALIZATION_FAILURE";
+            case ApplicationExitInfo.REASON_PERMISSION_CHANGE: return "PERMISSION_CHANGE";
+            case ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE: return "EXCESSIVE_RESOURCE_USAGE(リソース使いすぎ)";
+            case ApplicationExitInfo.REASON_USER_REQUESTED: return "USER_REQUESTED(ユーザー操作)";
+            case ApplicationExitInfo.REASON_USER_STOPPED: return "USER_STOPPED";
+            case ApplicationExitInfo.REASON_DEPENDENCY_DIED: return "DEPENDENCY_DIED";
+            case ApplicationExitInfo.REASON_OTHER: return "OTHER(OSの判断による終了)";
+            default: return "reason=" + reason;
+        }
     }
 }
