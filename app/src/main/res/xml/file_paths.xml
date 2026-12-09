@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- getExternalFilesDir(null) 以下(ログファイル・保存動画の既定フォルダ)を共有対象にする -->
+    <external-files-path name="external_files" path="." />
+</paths>
