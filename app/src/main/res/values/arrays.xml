@@ -8,6 +8,9 @@
         <item>120秒</item>
         <item>150秒</item>
         <item>180秒</item>
+        <item>210秒</item>
+        <item>240秒</item>
+        <item>270秒</item>
         <item>300秒</item>
     </string-array>
     <integer-array name="buffer_duration_values">
@@ -17,19 +20,12 @@
         <item>120</item>
         <item>150</item>
         <item>180</item>
+        <item>210</item>
+        <item>240</item>
+        <item>270</item>
         <item>300</item>
     </integer-array>
 
-    <string-array name="frame_rate_labels">
-        <item>15fps(データ量小)</item>
-        <item>30fps(標準)</item>
-        <item>60fps(データ量大・端末により非対応)</item>
-    </string-array>
-    <integer-array name="frame_rate_values">
-        <item>15</item>
-        <item>30</item>
-        <item>60</item>
-    </integer-array>
 
     <string-array name="quality_labels">
         <item>低画質(854px/4Mbps)</item>
