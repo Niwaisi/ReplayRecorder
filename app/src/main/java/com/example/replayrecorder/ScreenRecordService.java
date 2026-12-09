@@ -73,11 +73,12 @@ public class ScreenRecordService extends Service {
     private static final int AUDIO_BITRATE = 128_000;
     private static final int AUDIO_CHANNEL_COUNT = 2;
 
-    // リプレイバッファはメモリ(Javaヒープ)に保持する。
-    // これはその合計サイズの上限。実際には、アプリが使えるヒープ上限の約6割も上限になる
-    // (ヒープを使い切ってOutOfMemoryや強制終了になるのを防ぐため)。
-    private static final long MAX_BUFFER_BYTES = 512L * 1024 * 1024; // 512MB
-    private static final double MAX_HEAP_RATIO = 0.6;
+    // リプレイバッファはメモリに保持する。Javaヒープの上限(端末ごとに決まっていて、
+    // 512MBの端末が多い)に縛られないよう、ヒープの外(SharedMemory)に置く。
+    // これはその保持上限(1GiB)。確保できない場合は、小さくして再試行する。
+    // 確保できた実際の上限は、録画開始時のログ(`設定:` の行の bufferCap)で確認できる。
+    // 実際に使う物理メモリ(RAM)は最大でこの値の分だけ増える点に注意。
+    private static final long MAX_BUFFER_BYTES = 1024L * 1024 * 1024; // 1GiB
 
     // 映像のフレームレートは固定しない(可変フレームレート)。
     // 画面が更新されたときだけフレームが届き、そのタイムスタンプのまま保存する。
@@ -120,7 +121,7 @@ public class ScreenRecordService extends Service {
     // 映像の出力フレームレート等を診断ログに出す(映像スレッドからのみ使う)
     private VideoStats videoStats;
 
-    private MemoryRingBuffer ringBuffer;
+    private OffHeapRingBuffer ringBuffer;
 
     // 保存処理(ストレージ読み出し+mp4書き出し)は時間がかかるため、
     // エンコーダーのコールバックを止めないよう専用スレッドで実行する
@@ -227,9 +228,14 @@ public class ScreenRecordService extends Service {
             return;
         }
 
-        loadSettings();
-
+        // startForegroundService で起動されているので、まずフォアグラウンド化する
         startForegroundCompat(buildNotification("リプレイバッファ録画中"));
+
+        if (!loadSettings()) {
+            showToast("録画バッファ用のメモリを確保できなかったため、録画を開始できません");
+            stopSelfCleanly();
+            return;
+        }
 
         MediaProjectionManager projectionManager =
                 (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
@@ -259,7 +265,7 @@ public class ScreenRecordService extends Service {
     }
 
     /** ユーザーが設定画面(スピナー)で選んだ、録画時間・画質を読み込む */
-    private void loadSettings() {
+    private boolean loadSettings() {
         SharedPreferences prefs = getSharedPreferences(Prefs.NAME, MODE_PRIVATE);
         int bufferSeconds = prefs.getInt(Prefs.KEY_BUFFER_SECONDS, Prefs.DEFAULT_BUFFER_SECONDS);
         int qualityLevel = prefs.getInt(Prefs.KEY_QUALITY_LEVEL, Prefs.DEFAULT_QUALITY_LEVEL);
@@ -268,15 +274,18 @@ public class ScreenRecordService extends Service {
         maxDimension = preset.first;
         videoBitrate = preset.second;
 
-        // Javaヒープの上限に対する割合でも制限する(OutOfMemory対策)
-        long heapLimit = (long) (Runtime.getRuntime().maxMemory() * MAX_HEAP_RATIO);
-        long cap = Math.min(MAX_BUFFER_BYTES, heapLimit);
-        ringBuffer = new MemoryRingBuffer(bufferSeconds * 1_000_000L, cap);
+        try {
+            ringBuffer = OffHeapRingBuffer.create(bufferSeconds * 1_000_000L, MAX_BUFFER_BYTES);
+        } catch (IOException e) {
+            AppLogger.e(TAG, "録画バッファを確保できませんでした", e);
+            return false;
+        }
 
         AppLogger.i(TAG, "設定: buffer=" + bufferSeconds + "s, fps=可変(画面更新のまま)"
                 + ", maxDimension=" + maxDimension + ", bitrate=" + videoBitrate
-                + ", bufferCap=" + (cap / (1024 * 1024)) + "MB(heap上限="
-                + (Runtime.getRuntime().maxMemory() / (1024 * 1024)) + "MB)");
+                + ", bufferCap=" + (ringBuffer.capacityBytes() / (1024 * 1024))
+                + "MiB(ヒープ外, 要求=" + (MAX_BUFFER_BYTES / (1024 * 1024)) + "MiB)");
+        return true;
     }
 
     private void startForegroundCompat(Notification notification) {
@@ -566,12 +575,12 @@ public class ScreenRecordService extends Service {
         }
 
         // 保存中にバッファが更新されても影響を受けないよう、ある時点の内容を固定して読み出す
-        try (MemoryRingBuffer.Snapshot snapshot = ringBuffer.snapshot()) {
+        try (OffHeapRingBuffer.Snapshot snapshot = ringBuffer.snapshot()) {
             writeSnapshotToFile(snapshot, vFormat);
         }
     }
 
-    private void writeSnapshotToFile(MemoryRingBuffer.Snapshot snapshot, MediaFormat vFormat)
+    private void writeSnapshotToFile(OffHeapRingBuffer.Snapshot snapshot, MediaFormat vFormat)
             throws IOException {
         if (snapshot.frames.isEmpty()) {
             AppLogger.w(TAG, "バッファが空です");
@@ -582,7 +591,7 @@ public class ScreenRecordService extends Service {
         // (H.264はキーフレームからしかデコードを開始できないため)
         int firstKeyFrameIndex = -1;
         for (int i = 0; i < snapshot.frames.size(); i++) {
-            MemoryRingBuffer.FrameRef f = snapshot.frames.get(i);
+            OffHeapRingBuffer.FrameRef f = snapshot.frames.get(i);
             if (f.trackType == TrackType.VIDEO && f.isKeyFrame()) {
                 firstKeyFrameIndex = i;
                 break;
@@ -645,27 +654,41 @@ public class ScreenRecordService extends Service {
 
         muxer.start();
 
-        MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
-        for (MemoryRingBuffer.FrameRef frame : snapshot.frames) {
-            if (frame.presentationTimeUs < startTimeUs) continue;
+        boolean completed = false;
+        try {
+            MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
+            for (OffHeapRingBuffer.FrameRef frame : snapshot.frames) {
+                if (frame.presentationTimeUs < startTimeUs) continue;
 
-            int trackIndex;
-            if (frame.trackType == TrackType.VIDEO) {
-                trackIndex = videoTrackIndex;
-            } else {
-                if (audioTrackIndex < 0) continue;
-                trackIndex = audioTrackIndex;
+                int trackIndex;
+                if (frame.trackType == TrackType.VIDEO) {
+                    trackIndex = videoTrackIndex;
+                } else {
+                    if (audioTrackIndex < 0) continue;
+                    trackIndex = audioTrackIndex;
+                }
+
+                // バッファが上書き/解放されていた場合は、ここで IOException になる
+                ByteBuffer byteBuffer = ByteBuffer.wrap(snapshot.read(frame));
+                bufferInfo.set(0, frame.size, frame.presentationTimeUs - startTimeUs, frame.flags);
+                muxer.writeSampleData(trackIndex, byteBuffer, bufferInfo);
             }
-
-            ByteBuffer byteBuffer = ByteBuffer.wrap(snapshot.read(frame));
-            bufferInfo.set(0, frame.size, frame.presentationTimeUs - startTimeUs, frame.flags);
-            muxer.writeSampleData(trackIndex, byteBuffer, bufferInfo);
-        }
-
-        muxer.stop();
-        muxer.release();
-        if (pfd != null) {
-            pfd.close();
+            muxer.stop();
+            completed = true;
+        } finally {
+            // 途中で失敗しても、muxerとファイルを必ず閉じる
+            try {
+                muxer.release();
+            } catch (RuntimeException e) {
+                AppLogger.w(TAG, "muxerの解放に失敗しました: " + e);
+            }
+            if (pfd != null) {
+                pfd.close();
+            }
+            if (!completed) {
+                AppLogger.w(TAG, "保存に失敗したため、途中までのファイルが残っている可能性があります: "
+                        + savedLocationDescription);
+            }
         }
 
         AppLogger.i(TAG, "リプレイを保存しました: " + savedLocationDescription);
@@ -732,7 +755,8 @@ public class ScreenRecordService extends Service {
             audioFormat = null;
             videoStats = null;
             if (ringBuffer != null) {
-                ringBuffer.clear();
+                ringBuffer.release(); // ヒープ外の領域を解放する
+                ringBuffer = null;
             }
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
