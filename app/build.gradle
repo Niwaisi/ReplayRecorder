@@ -4,13 +4,13 @@ plugins {
 
 android {
     namespace 'com.example.replayrecorder'
-    compileSdk 36
+    compileSdk 37
 
     defaultConfig {
         applicationId "com.example.replayrecorder"
         // AudioPlaybackCaptureConfiguration (内部音声キャプチャ) は API 29 以降が必要
         minSdk 29
-        targetSdk 36
+        targetSdk 37
         versionCode 1
         versionName "1.0"
     }
@@ -22,15 +22,20 @@ android {
     }
 
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_1_8
-        targetCompatibility JavaVersion.VERSION_1_8
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
     }
 }
 
 dependencies {
     // Java版のため -ktx が付かない素の成果物を使用
-    implementation 'androidx.core:core:1.13.1'
-    implementation 'androidx.activity:activity:1.9.0'
+    implementation 'androidx.core:core:1.19.0'
+    implementation 'androidx.activity:activity:1.13.0'
     implementation libs.appcompat
     implementation libs.material
+    implementation libs.constraintlayout
+
+    testImplementation libs.junit
+    androidTestImplementation libs.ext.junit
+    androidTestImplementation libs.espresso.core
 }

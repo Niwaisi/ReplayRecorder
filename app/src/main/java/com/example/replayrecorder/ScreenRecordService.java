@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
-import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
@@ -70,7 +69,7 @@ public class ScreenRecordService extends Service {
     // リングバッファが実際に使うメモリの安全上限。
     // 端末のヒープ上限を超えてOutOfMemoryになるのを防ぐため、
     // 「録画時間×ビットレート」がどんなに大きい設定でもこれ以上は保持しない。
-    private static final long MAX_BUFFER_BYTES = 1024L * 1024 * 1024; // 1GiB ≒ 1.074GB
+    private static final long MAX_BUFFER_BYTES = 500L * 1024 * 1024; // 500MB
 
     /** 画質レベル(0=低 1=標準 2=高) -> (長辺の上限px, ビットレート) */
     private static Pair<Integer, Integer> qualityPreset(int level) {
@@ -592,34 +591,12 @@ public class ScreenRecordService extends Service {
         }
     }
 
-    /** 通知のボタンから、このサービスに保存/停止の指示を送るためのPendingIntent */
-    private PendingIntent buildServiceActionIntent(String action, int requestCode) {
-        Intent intent = new Intent(this, ScreenRecordService.class);
-        intent.setAction(action);
-        // サービスは既にフォアグラウンドで動作中なので getService で十分
-        return PendingIntent.getService(
-                this, requestCode, intent,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-    }
-
     private Notification buildNotification(String text) {
-        // 通知本体をタップしたらアプリ画面を開く
-        Intent openAppIntent = new Intent(this, MainActivity.class);
-        openAppIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        PendingIntent openAppPendingIntent = PendingIntent.getActivity(
-                this, 0, openAppIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-
         return new NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
                 .setContentTitle("ReplayRecorder")
                 .setContentText(text)
                 .setSmallIcon(android.R.drawable.ic_menu_camera)
-                .setContentIntent(openAppPendingIntent)
                 .setOngoing(true)
-                .addAction(android.R.drawable.ic_menu_save, "保存",
-                        buildServiceActionIntent(ACTION_SAVE_REPLAY, 1))
-                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "停止",
-                        buildServiceActionIntent(ACTION_STOP, 2))
                 .build();
     }
 }
