@@ -34,6 +34,8 @@ import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
 import android.util.DisplayMetrics;
 import android.util.Pair;
+import android.util.Range;
+import android.view.Display;
 import android.view.Surface;
 import android.widget.Toast;
 
@@ -74,8 +76,8 @@ public class ScreenRecordService extends Service {
     // リプレイバッファはメモリ(Javaヒープ)に保持する。
     // これはその合計サイズの上限。実際には、アプリが使えるヒープ上限の約6割も上限になる
     // (ヒープを使い切ってOutOfMemoryや強制終了になるのを防ぐため)。
-    private static final long MAX_BUFFER_BYTES = 1024L * 1024 * 1024; // 1GiB ≒ 1.074GB
-    private static final double MAX_HEAP_RATIO = 0.8; // ヒープ上限の80%までしか使わない
+    private static final long MAX_BUFFER_BYTES = 512L * 1024 * 1024; // 512MB
+    private static final double MAX_HEAP_RATIO = 0.6;
 
     // 映像のフレームレートは固定しない(可変フレームレート)。
     // 画面が更新されたときだけフレームが届き、そのタイムスタンプのまま保存する。
@@ -106,8 +108,17 @@ public class ScreenRecordService extends Service {
     private volatile MediaFormat audioFormat;
     private volatile boolean isRecording = false;
 
-    private HandlerThread encoderThread;
-    private Handler encoderHandler;
+    // 映像と音声のエンコーダーのコールバックは、別々のスレッドで処理する。
+    // 音声の読み出し(AudioRecord.read)はデータが溜まるまで待つ呼び出しなので、
+    // 同じスレッドで映像の出力処理も行うと、その待ち時間のあいだ映像の処理が止まり、
+    // エンコーダーの出力が詰まってフレームが間引かれる原因になる。
+    private HandlerThread videoThread;
+    private Handler videoHandler;
+    private HandlerThread audioThread;
+    private Handler audioHandler;
+
+    // 映像の出力フレームレート等を診断ログに出す(映像スレッドからのみ使う)
+    private VideoStats videoStats;
 
     private MemoryRingBuffer ringBuffer;
 
@@ -227,9 +238,19 @@ public class ScreenRecordService extends Service {
 
         readScreenMetrics();
 
-        encoderThread = new HandlerThread("EncoderThread");
-        encoderThread.start();
-        encoderHandler = new Handler(encoderThread.getLooper());
+        logDisplayInfo();
+
+        videoThread = new HandlerThread("VideoEncoderThread",
+                android.os.Process.THREAD_PRIORITY_VIDEO);
+        videoThread.start();
+        videoHandler = new Handler(videoThread.getLooper());
+
+        audioThread = new HandlerThread("AudioEncoderThread",
+                android.os.Process.THREAD_PRIORITY_AUDIO);
+        audioThread.start();
+        audioHandler = new Handler(audioThread.getLooper());
+
+        videoStats = new VideoStats();
 
         isRecording = true;
         setupVideoEncoder();
@@ -307,13 +328,23 @@ public class ScreenRecordService extends Service {
 
             @Override
             public void onOutputBufferAvailable(MediaCodec codec, int index, MediaCodec.BufferInfo info) {
-                ByteBuffer buffer = codec.getOutputBuffer(index);
-                if (buffer != null && info.size > 0
-                        && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                    ringBuffer.add(TrackType.VIDEO, buffer, info.offset, info.size,
-                            info.presentationTimeUs, info.flags);
+                try {
+                    ByteBuffer buffer = codec.getOutputBuffer(index);
+                    if (buffer != null && info.size > 0
+                            && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                        ringBuffer.add(TrackType.VIDEO, buffer, info.offset, info.size,
+                                info.presentationTimeUs, info.flags);
+                        VideoStats stats = videoStats;
+                        if (stats != null) {
+                            stats.onFrame(info.presentationTimeUs, info.size,
+                                    (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0);
+                        }
+                    }
+                    codec.releaseOutputBuffer(index, false);
+                } catch (IllegalStateException e) {
+                    // 停止処理中にエンコーダーが解放された場合など
+                    if (isRecording) AppLogger.w(TAG, "映像の出力処理に失敗しました: " + e);
                 }
-                codec.releaseOutputBuffer(index, false);
             }
 
             @Override
@@ -325,9 +356,63 @@ public class ScreenRecordService extends Service {
             public void onOutputFormatChanged(MediaCodec codec, MediaFormat format) {
                 videoFormat = format;
             }
-        }, encoderHandler);
+        }, videoHandler);
 
         videoEncoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+        logEncoderInfo();
+    }
+
+    /** 選ばれた映像エンコーダーの種類と性能をログに残す(フレームレート低下の原因調査用) */
+    private void logEncoderInfo() {
+        try {
+            MediaCodecInfo info = videoEncoder.getCodecInfo();
+            AppLogger.i(TAG, "映像エンコーダー: " + info.getName()
+                    + " (ハードウェア=" + info.isHardwareAccelerated()
+                    + ", ソフトウェアのみ=" + info.isSoftwareOnly() + ")");
+
+            MediaCodecInfo.VideoCapabilities vc =
+                    info.getCapabilitiesForType(VIDEO_MIME).getVideoCapabilities();
+            if (vc == null) return;
+
+            boolean sizeOk = vc.isSizeSupported(screenWidth, screenHeight);
+            StringBuilder sb = new StringBuilder();
+            sb.append("エンコーダー性能(").append(screenWidth).append("x").append(screenHeight)
+                    .append("): サイズ対応=").append(sizeOk);
+            if (sizeOk) {
+                sb.append(", 対応fps=").append(vc.getSupportedFrameRatesFor(screenWidth, screenHeight));
+                Range<Double> achievable = vc.getAchievableFrameRatesFor(screenWidth, screenHeight);
+                sb.append(", 実現可能fps(目安)=").append(achievable != null ? achievable : "不明");
+            }
+            sb.append(", ビットレート範囲=").append(vc.getBitrateRange());
+            AppLogger.i(TAG, sb.toString());
+        } catch (Exception e) {
+            AppLogger.w(TAG, "エンコーダー情報の取得に失敗しました: " + e);
+        }
+    }
+
+    /** 画面のリフレッシュレートと対応モードをログに残す */
+    private void logDisplayInfo() {
+        try {
+            DisplayManager dm = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+            Display display = dm.getDisplay(Display.DEFAULT_DISPLAY);
+            if (display == null) return;
+
+            Display.Mode mode = display.getMode();
+            StringBuilder sb = new StringBuilder();
+            sb.append("画面: 現在=").append(mode.getPhysicalWidth()).append("x")
+                    .append(mode.getPhysicalHeight()).append("@")
+                    .append(String.format(Locale.US, "%.1f", mode.getRefreshRate())).append("Hz")
+                    .append(", 対応モード=");
+            for (Display.Mode m : display.getSupportedModes()) {
+                sb.append(m.getPhysicalWidth()).append("x").append(m.getPhysicalHeight())
+                        .append("@").append(String.format(Locale.US, "%.0f", m.getRefreshRate()))
+                        .append("Hz ");
+            }
+            sb.append("(リフレッシュレートは省電力機能などで動的に変わることがあります)");
+            AppLogger.i(TAG, sb.toString());
+        } catch (Exception e) {
+            AppLogger.w(TAG, "画面情報の取得に失敗しました: " + e);
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -349,33 +434,45 @@ public class ScreenRecordService extends Service {
         audioEncoder.setCallback(new MediaCodec.Callback() {
             @Override
             public void onInputBufferAvailable(MediaCodec codec, int index) {
-                if (!isRecording || audioRecord == null) return;
-                ByteBuffer inputBuffer = codec.getInputBuffer(index);
-                if (inputBuffer == null) return;
-
-                int readBytes;
+                AudioRecord record = audioRecord;
+                if (!isRecording || record == null) return;
                 try {
-                    readBytes = audioRecord.read(inputBuffer, inputBuffer.capacity());
-                } catch (Exception e) {
-                    readBytes = -1;
-                }
+                    ByteBuffer inputBuffer = codec.getInputBuffer(index);
+                    if (inputBuffer == null) return;
 
-                if (readBytes > 0) {
-                    codec.queueInputBuffer(index, 0, readBytes, System.nanoTime() / 1000, 0);
-                } else {
-                    codec.queueInputBuffer(index, 0, 0, System.nanoTime() / 1000, 0);
+                    // データが溜まるまで待つ呼び出し。専用スレッドなので映像側には影響しない
+                    int readBytes;
+                    try {
+                        readBytes = record.read(inputBuffer, inputBuffer.capacity());
+                    } catch (Exception e) {
+                        readBytes = -1;
+                    }
+
+                    long ptsUs = System.nanoTime() / 1000;
+                    if (readBytes > 0) {
+                        codec.queueInputBuffer(index, 0, readBytes, ptsUs, 0);
+                    } else {
+                        codec.queueInputBuffer(index, 0, 0, ptsUs, 0);
+                    }
+                } catch (IllegalStateException e) {
+                    // 読み出しの待機中に停止処理が走り、エンコーダーが解放された場合など
+                    if (isRecording) AppLogger.w(TAG, "音声の入力処理に失敗しました: " + e);
                 }
             }
 
             @Override
             public void onOutputBufferAvailable(MediaCodec codec, int index, MediaCodec.BufferInfo info) {
-                ByteBuffer buffer = codec.getOutputBuffer(index);
-                if (buffer != null && info.size > 0
-                        && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                    ringBuffer.add(TrackType.AUDIO, buffer, info.offset, info.size,
-                            info.presentationTimeUs, info.flags);
+                try {
+                    ByteBuffer buffer = codec.getOutputBuffer(index);
+                    if (buffer != null && info.size > 0
+                            && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                        ringBuffer.add(TrackType.AUDIO, buffer, info.offset, info.size,
+                                info.presentationTimeUs, info.flags);
+                    }
+                    codec.releaseOutputBuffer(index, false);
+                } catch (IllegalStateException e) {
+                    if (isRecording) AppLogger.w(TAG, "音声の出力処理に失敗しました: " + e);
                 }
-                codec.releaseOutputBuffer(index, false);
             }
 
             @Override
@@ -387,7 +484,7 @@ public class ScreenRecordService extends Service {
             public void onOutputFormatChanged(MediaCodec codec, MediaFormat format) {
                 audioFormat = format;
             }
-        }, encoderHandler);
+        }, audioHandler);
 
         audioEncoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
     }
@@ -438,7 +535,7 @@ public class ScreenRecordService extends Service {
                 "ReplayRecorderDisplay",
                 screenWidth, screenHeight, screenDensity,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                inputSurface, null, encoderHandler);
+                inputSurface, null, videoHandler);
     }
 
     // ---------------------------------------------------------------------
@@ -599,6 +696,12 @@ public class ScreenRecordService extends Service {
         isRecording = false;
         try {
             if (virtualDisplay != null) virtualDisplay.release();
+            // 音声スレッドが AudioRecord.read で待っていると、エンコーダーの停止後に
+            // 入力処理へ進んで例外になるため、先に読み出しを止める
+            if (audioRecord != null) {
+                audioRecord.stop();
+                audioRecord.release();
+            }
             if (videoEncoder != null) {
                 videoEncoder.stop();
                 videoEncoder.release();
@@ -607,16 +710,15 @@ public class ScreenRecordService extends Service {
                 audioEncoder.stop();
                 audioEncoder.release();
             }
-            if (audioRecord != null) {
-                audioRecord.stop();
-                audioRecord.release();
-            }
             if (mediaProjection != null) {
                 mediaProjection.unregisterCallback(projectionCallback);
                 mediaProjection.stop();
             }
-            if (encoderThread != null) {
-                encoderThread.quitSafely();
+            if (videoThread != null) {
+                videoThread.quitSafely();
+            }
+            if (audioThread != null) {
+                audioThread.quitSafely();
             }
         } catch (Exception e) {
             AppLogger.e(TAG, "停止処理でエラー", e);
@@ -628,6 +730,7 @@ public class ScreenRecordService extends Service {
             mediaProjection = null;
             videoFormat = null;
             audioFormat = null;
+            videoStats = null;
             if (ringBuffer != null) {
                 ringBuffer.clear();
             }
