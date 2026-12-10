@@ -32,6 +32,7 @@ Android向け「リプレイバッファ」機能付き画面収録アプリの�
 - **内部音声キャプチャ**: `AudioPlaybackCaptureConfiguration`(API 29+)。DRM保護されたコンテンツ(一部の動画配信アプリなど)は仕様上キャプチャできません
 - **Foreground Service**: Android 10+で`MediaProjection`利用に必須。Android 14以降は`foregroundServiceType="mediaProjection"`の指定と`FOREGROUND_SERVICE_MEDIA_PROJECTION`権限が必須
 - 最大のメモリ使用量は約1GB(1GiB)です。端末によっては正常に録画できない場合やアプリがクラッシュすることがあります。
+- 正常に録画ができない場合は録画時間を短くしてみたり録画画質を下げてみてみたりしてください。
 
 ## アプリ画面から設定できる項目
 
