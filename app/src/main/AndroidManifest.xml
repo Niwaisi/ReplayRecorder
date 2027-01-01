@@ -5,6 +5,8 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <!-- マイク音声を録音に含める場合、Android 14以降は「マイク」種別のフォアグラウンドサービスが必要 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <!-- Android 13+ で通知を出すために必要 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
@@ -26,7 +28,7 @@
 
         <service
             android:name=".ScreenRecordService"
-            android:foregroundServiceType="mediaProjection"
+            android:foregroundServiceType="mediaProjection|microphone"
             android:exported="false" />
 
         <!-- ログファイルを他アプリ(メールやチャットなど)に共有するためのFileProvider -->
