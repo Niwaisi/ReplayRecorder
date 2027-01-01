@@ -13,7 +13,9 @@ import android.os.Bundle;
 import android.provider.DocumentsContract;
 import android.view.View;
 import android.widget.AdapterView;
+import android.widget.Button;
 import android.widget.Spinner;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -34,6 +36,11 @@ public class MainActivity extends ComponentActivity {
     private TextView statusText;
     private TextView folderText;
     private MediaProjectionManager projectionManager;
+
+    private Button startButton;
+    private Button stopButton;
+    private Switch micSwitch;
+    private boolean updatingMicSwitch = false; // プログラムからの切り替えで、リスナーが反応しないようにする
 
     private Spinner bufferDurationSpinner;
     private Spinner qualitySpinner;
@@ -82,6 +89,19 @@ public class MainActivity extends ComponentActivity {
                 }
             });
 
+    // サービスからの状態変化(録画の開始/停止、マイクの強制OFFなど)を受け取る
+    private final RecordingState.Listener recordingListener = new RecordingState.Listener() {
+        @Override
+        public void onRecordingStateChanged(boolean recording) {
+            updateRecordingUi();
+        }
+
+        @Override
+        public void onMicStateChanged(boolean enabled) {
+            setMicSwitchChecked(enabled);
+        }
+    };
+
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -102,15 +122,17 @@ public class MainActivity extends ComponentActivity {
         setupSettingsSpinners();
 
         findViewById(R.id.selectFolderButton).setOnClickListener(v -> folderPickerLauncher.launch(null));
-        findViewById(R.id.startButton).setOnClickListener(v -> requestPermissionsThenStart());
+        startButton = findViewById(R.id.startButton);
+        stopButton = findViewById(R.id.stopButton);
+        micSwitch = findViewById(R.id.micSwitch);
+
+        startButton.setOnClickListener(v -> requestPermissionsThenStart());
         findViewById(R.id.saveButton).setOnClickListener(v -> {
             sendServiceAction(ScreenRecordService.ACTION_SAVE_REPLAY);
             Toast.makeText(this, "直近の映像を保存します", Toast.LENGTH_SHORT).show();
         });
-        findViewById(R.id.stopButton).setOnClickListener(v -> {
-            sendServiceAction(ScreenRecordService.ACTION_STOP);
-            statusText.setText("停止しました");
-        });
+        stopButton.setOnClickListener(v -> sendServiceAction(ScreenRecordService.ACTION_STOP));
+        setupMicSwitch();
         findViewById(R.id.shareLogButton).setOnClickListener(v -> shareLogFile());
         findViewById(R.id.clearLogButton).setOnClickListener(v -> {
             AppLogger.clear();
@@ -135,6 +157,64 @@ public class MainActivity extends ComponentActivity {
         intent.putExtra(Intent.EXTRA_STREAM, uri);
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         startActivity(Intent.createChooser(intent, "ログを共有"));
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        RecordingState.addListener(recordingListener);
+        // 画面が見えていない間に録画が止まった/始まった場合にも、表示を合わせる
+        updateRecordingUi();
+        setMicSwitchChecked(getSharedPreferences(Prefs.NAME, MODE_PRIVATE)
+                .getBoolean(Prefs.KEY_MIC_ENABLED, false));
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        RecordingState.removeListener(recordingListener);
+    }
+
+    // ---------------------------------------------------------------------
+    // 録画中かどうかに応じた表示(録画開始ボタンと停止ボタンの入れ替え)
+    // ---------------------------------------------------------------------
+
+    private void updateRecordingUi() {
+        boolean recording = RecordingState.isRecording();
+        startButton.setVisibility(recording ? View.GONE : View.VISIBLE);
+        stopButton.setVisibility(recording ? View.VISIBLE : View.GONE);
+        statusText.setText(recording
+                ? "リプレイバッファ録画中…(直近" + RecordingState.getBufferSeconds() + "秒を常時保持)"
+                : "録画停止中");
+    }
+
+    // ---------------------------------------------------------------------
+    // マイク音声のON/OFF
+    // ---------------------------------------------------------------------
+
+    private void setupMicSwitch() {
+        SharedPreferences prefs = getSharedPreferences(Prefs.NAME, MODE_PRIVATE);
+        setMicSwitchChecked(prefs.getBoolean(Prefs.KEY_MIC_ENABLED, false));
+
+        micSwitch.setOnCheckedChangeListener((button, checked) -> {
+            if (updatingMicSwitch) return;
+            prefs.edit().putBoolean(Prefs.KEY_MIC_ENABLED, checked).apply();
+
+            // 録画中なら、その場で反映するようサービスに伝える(停止中は次の録画開始時に反映される)
+            if (RecordingState.isRecording()) {
+                Intent intent = new Intent(this, ScreenRecordService.class);
+                intent.setAction(ScreenRecordService.ACTION_SET_MIC);
+                intent.putExtra(ScreenRecordService.EXTRA_MIC_ENABLED, checked);
+                startService(intent);
+            }
+        });
+    }
+
+    private void setMicSwitchChecked(boolean checked) {
+        if (micSwitch == null || micSwitch.isChecked() == checked) return;
+        updatingMicSwitch = true;
+        micSwitch.setChecked(checked);
+        updatingMicSwitch = false;
     }
 
     // ---------------------------------------------------------------------
@@ -235,10 +315,7 @@ public class MainActivity extends ComponentActivity {
         intent.putExtra(ScreenRecordService.EXTRA_RESULT_CODE, resultCode);
         intent.putExtra(ScreenRecordService.EXTRA_RESULT_DATA, data);
         ContextCompat.startForegroundService(this, intent);
-
-        int bufferSeconds = getSharedPreferences(Prefs.NAME, MODE_PRIVATE)
-                .getInt(Prefs.KEY_BUFFER_SECONDS, Prefs.DEFAULT_BUFFER_SECONDS);
-        statusText.setText("リプレイバッファ録画中…(直近" + bufferSeconds + "秒を常時保持)");
+        // ボタンや状態表示は、サービスが録画を始めた時点で RecordingState 経由で切り替わる
     }
 
     private void sendServiceAction(String action) {

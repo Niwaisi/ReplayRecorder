@@ -74,6 +74,15 @@
             android:layout_marginTop="24dp"
             android:text="リプレイバッファ録画開始" />
 
+        <!-- 録画中だけ表示され、録画開始ボタンと入れ替わる -->
+        <Button
+            android:id="@+id/stopButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:text="録画を停止"
+            android:visibility="gone" />
+
         <Button
             android:id="@+id/saveButton"
             android:layout_width="match_parent"
@@ -81,12 +90,14 @@
             android:layout_marginTop="16dp"
             android:text="直近を保存" />
 
-        <Button
-            android:id="@+id/stopButton"
+        <!-- 停止ボタンがあった場所: マイク音声のON/OFF -->
+        <Switch
+            android:id="@+id/micSwitch"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
-            android:text="停止" />
+            android:minHeight="48dp"
+            android:text="マイク音声を録音に含める(外部マイク対応)" />
 
         <Button
             android:id="@+id/shareLogButton"
