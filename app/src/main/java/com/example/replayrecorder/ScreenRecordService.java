@@ -89,7 +89,7 @@ public class ScreenRecordService extends Service {
     // これはその保持上限(1GiB)。確保できない場合は、小さくして再試行する。
     // 確保できた実際の上限は、録画開始時のログ(`設定:` の行の bufferCap)で確認できる。
     // 実際に使う物理メモリ(RAM)は最大でこの値の分だけ増える点に注意。
-    private static final long MAX_BUFFER_BYTES = 1024L * 1024 * 1024; // 1GiB
+    private static final long MAX_BUFFER_BYTES = 2048L * 1024 * 1024; // 2GiB
 
     // 映像のフレームレートは固定しない(可変フレームレート)。
     // 画面が更新されたときだけフレームが届き、そのタイムスタンプのまま保存する。
