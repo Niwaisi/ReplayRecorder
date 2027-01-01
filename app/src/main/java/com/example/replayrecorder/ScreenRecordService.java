@@ -1,14 +1,17 @@
 package com.example.replayrecorder;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
@@ -20,6 +23,7 @@ import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
 import android.media.MediaMuxer;
+import android.media.MediaRecorder;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
@@ -45,6 +49,7 @@ import androidx.core.app.NotificationCompat;
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
@@ -58,6 +63,8 @@ public class ScreenRecordService extends Service {
     public static final String ACTION_START = "com.example.replayrecorder.START";
     public static final String ACTION_SAVE_REPLAY = "com.example.replayrecorder.SAVE_REPLAY";
     public static final String ACTION_STOP = "com.example.replayrecorder.STOP";
+    public static final String ACTION_SET_MIC = "com.example.replayrecorder.SET_MIC";
+    public static final String EXTRA_MIC_ENABLED = "extra_mic_enabled";
     public static final String EXTRA_RESULT_CODE = "extra_result_code";
     public static final String EXTRA_RESULT_DATA = "extra_result_data";
 
@@ -72,6 +79,10 @@ public class ScreenRecordService extends Service {
     private static final int AUDIO_SAMPLE_RATE = 44100;
     private static final int AUDIO_BITRATE = 128_000;
     private static final int AUDIO_CHANNEL_COUNT = 2;
+
+    // マイク音声を混ぜるとき、一度に読み出す内部音声の最大バイト数(ステレオ16bit)。
+    // 内部音声とマイクを同じ長さずつ読むので、長すぎると待ち時間が増える。
+    private static final int AUDIO_MIX_CHUNK_BYTES = 4096;
 
     // リプレイバッファはメモリに保持する。Javaヒープの上限(端末ごとに決まっていて、
     // 512MBの端末が多い)に縛られないよう、ヒープの外(SharedMemory)に置く。
@@ -104,6 +115,15 @@ public class ScreenRecordService extends Service {
     private MediaCodec videoEncoder;
     private MediaCodec audioEncoder;
     private AudioRecord audioRecord;
+
+    // マイク音声(外部マイクを含む端末の標準の入力)。ON/OFFは録画中でも切り替えられる。
+    // micRecord の作成・解放・読み出しは、必ず音声スレッドで行う(スレッド間の競合を避けるため)。
+    private volatile boolean micEnabled = false;
+    private AudioRecord micRecord;
+    private short[] playbackShorts; // 音声スレッド専用の作業用配列
+    private short[] micShorts;
+
+    private int activeBufferSeconds = 0;
 
     private volatile MediaFormat videoFormat;
     private volatile MediaFormat audioFormat;
@@ -198,6 +218,9 @@ public class ScreenRecordService extends Service {
                 case ACTION_STOP:
                     stopSelfCleanly();
                     break;
+                case ACTION_SET_MIC:
+                    handleSetMic(intent.getBooleanExtra(EXTRA_MIC_ENABLED, false));
+                    break;
                 default:
                     break;
             }
@@ -259,6 +282,7 @@ public class ScreenRecordService extends Service {
         videoStats = new VideoStats();
 
         isRecording = true;
+        RecordingState.setRecording(true, activeBufferSeconds);
         setupVideoEncoder();
         setupAudioEncoder();
         setupVirtualDisplayAndStart();
@@ -273,6 +297,8 @@ public class ScreenRecordService extends Service {
         Pair<Integer, Integer> preset = qualityPreset(qualityLevel);
         maxDimension = preset.first;
         videoBitrate = preset.second;
+        activeBufferSeconds = bufferSeconds;
+        micEnabled = prefs.getBoolean(Prefs.KEY_MIC_ENABLED, false);
 
         try {
             ringBuffer = OffHeapRingBuffer.create(bufferSeconds * 1_000_000L, MAX_BUFFER_BYTES);
@@ -284,17 +310,69 @@ public class ScreenRecordService extends Service {
         AppLogger.i(TAG, "設定: buffer=" + bufferSeconds + "s, fps=可変(画面更新のまま)"
                 + ", maxDimension=" + maxDimension + ", bitrate=" + videoBitrate
                 + ", bufferCap=" + (ringBuffer.capacityBytes() / (1024 * 1024))
-                + "MiB(ヒープ外, 要求=" + (MAX_BUFFER_BYTES / (1024 * 1024)) + "MiB)");
+                + "MiB(ヒープ外, 要求=" + (MAX_BUFFER_BYTES / (1024 * 1024)) + "MiB)"
+                + ", マイク=" + (micEnabled ? "ON" : "OFF"));
         return true;
     }
 
     private void startForegroundCompat(Notification notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
-        } else {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             startForeground(NOTIFICATION_ID, notification);
+            return;
         }
+
+        final int projectionType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+        int type = projectionType;
+        if (canUseMicrophoneForegroundType()) {
+            type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+        }
+
+        try {
+            startForeground(NOTIFICATION_ID, notification, type);
+        } catch (RuntimeException e) {
+            if (type == projectionType) throw e;
+            // マイク種別を付けたことが原因で失敗した場合は、画面収録だけで開始する
+            AppLogger.e(TAG, "マイク種別を付けたフォアグラウンド化に失敗したため、画面収録のみで開始します", e);
+            startForeground(NOTIFICATION_ID, notification, projectionType);
+        }
+    }
+
+    /**
+     * 「マイク」種別をフォアグラウンドサービスに付けてよいかを確認する。
+     * 条件を満たさないまま指定すると、startForeground が例外を投げてアプリがクラッシュするため。
+     * 付けられない場合でも、マイクは画面が表示されている間なら使える
+     * (ゲーム中などバックグラウンドでは、この種別がないとマイクの音が入らない)。
+     */
+    private boolean canUseMicrophoneForegroundType() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false;
+
+        // 1. マニフェストに宣言されているか(宣言のない種別を指定すると IllegalArgumentException になる)
+        try {
+            ServiceInfo info = getPackageManager().getServiceInfo(
+                    new ComponentName(this, ScreenRecordService.class), 0);
+            if ((info.getForegroundServiceType() & ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) == 0) {
+                AppLogger.w(TAG, "マニフェストの foregroundServiceType に microphone が宣言されていないため、"
+                        + "マイク種別なしで開始します(AndroidManifest.xmlを更新してください)");
+                return false;
+            }
+        } catch (PackageManager.NameNotFoundException e) {
+            return false;
+        }
+
+        // 2. マイクの権限
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            AppLogger.w(TAG, "マイクの権限がないため、マイク種別なしで開始します");
+            return false;
+        }
+
+        // 3. Android 14以降は、専用の権限も必要
+        if (Build.VERSION.SDK_INT >= 34 && checkSelfPermission(
+                "android.permission.FOREGROUND_SERVICE_MICROPHONE") != PackageManager.PERMISSION_GRANTED) {
+            AppLogger.w(TAG, "マニフェストに FOREGROUND_SERVICE_MICROPHONE 権限がないため、"
+                    + "マイク種別なしで開始します(AndroidManifest.xmlを更新してください)");
+            return false;
+        }
+        return true;
     }
 
     private void readScreenMetrics() {
@@ -449,10 +527,17 @@ public class ScreenRecordService extends Service {
                     ByteBuffer inputBuffer = codec.getInputBuffer(index);
                     if (inputBuffer == null) return;
 
+                    // マイクのON/OFFを反映する(AudioRecordの作成・解放は音声スレッドでだけ行う)
+                    updateMicRecorder();
+
                     // データが溜まるまで待つ呼び出し。専用スレッドなので映像側には影響しない
                     int readBytes;
                     try {
-                        readBytes = record.read(inputBuffer, inputBuffer.capacity());
+                        if (micRecord != null) {
+                            readBytes = readMixedAudio(record, inputBuffer); // 内部音声 + マイク
+                        } else {
+                            readBytes = record.read(inputBuffer, inputBuffer.capacity()); // 内部音声のみ
+                        }
                     } catch (Exception e) {
                         readBytes = -1;
                     }
@@ -496,6 +581,139 @@ public class ScreenRecordService extends Service {
         }, audioHandler);
 
         audioEncoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+    }
+
+    // ---------------------------------------------------------------------
+    // マイク音声(ON/OFFの切り替えと、内部音声への合成)
+    // ---------------------------------------------------------------------
+
+    /** 画面からの「マイクON/OFF」の指示。実際のAudioRecordの操作は、次の音声処理で音声スレッドが行う */
+    private void handleSetMic(boolean enabled) {
+        if (!isRecording) {
+            stopSelf(); // 録画していないのにサービスだけ残らないようにする
+            return;
+        }
+        micEnabled = enabled;
+        RecordingState.setMicEnabled(enabled);
+        AppLogger.i(TAG, "マイク音声を" + (enabled ? "ON" : "OFF") + "に切り替えます");
+    }
+
+    /** 音声スレッドから呼ぶ。micEnabled に合わせて、マイクのAudioRecordを作成・解放する */
+    private void updateMicRecorder() {
+        boolean want = micEnabled;
+        if (want && micRecord == null) {
+            micRecord = createMicRecord();
+            if (micRecord == null) {
+                forceMicOff("マイクを開始できなかったため、マイクはOFFのままです");
+            } else {
+                AppLogger.i(TAG, "マイク音声を開始しました");
+            }
+        } else if (!want && micRecord != null) {
+            releaseMicRecord();
+            AppLogger.i(TAG, "マイク音声を停止しました");
+        }
+    }
+
+    /** マイク(モノラル)の AudioRecord を作って録音を始める。失敗したら null */
+    private AudioRecord createMicRecord() {
+        AudioRecord record = null;
+        try {
+            AudioFormat format = new AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(AUDIO_SAMPLE_RATE)
+                    .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                    .build();
+            int minBufferSize = AudioRecord.getMinBufferSize(
+                    AUDIO_SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+
+            // MIC: 端末の標準のマイク入力。有線やUSBのマイクが接続されていれば、OSの標準の経路でそちらが使われる
+            record = new AudioRecord.Builder()
+                    .setAudioSource(MediaRecorder.AudioSource.MIC)
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(minBufferSize * 4)
+                    .build();
+            if (record.getState() != AudioRecord.STATE_INITIALIZED) {
+                record.release();
+                return null;
+            }
+            record.startRecording();
+            if (record.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                record.release();
+                return null;
+            }
+            return record;
+        } catch (Exception e) {
+            AppLogger.e(TAG, "マイクの開始に失敗しました", e);
+            if (record != null) {
+                try {
+                    record.release();
+                } catch (Exception ignored) {
+                }
+            }
+            return null;
+        }
+    }
+
+    /** 音声スレッドから呼ぶ(停止時は音声スレッドに依頼して呼ぶ) */
+    private void releaseMicRecord() {
+        AudioRecord record = micRecord;
+        micRecord = null;
+        if (record == null) return;
+        try {
+            record.stop();
+        } catch (Exception ignored) {
+        }
+        try {
+            record.release();
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** マイクだけをOFFに戻し、画面のスイッチと保存済みの設定にも反映する(録画は続ける) */
+    private void forceMicOff(String message) {
+        releaseMicRecord();
+        micEnabled = false;
+        getSharedPreferences(Prefs.NAME, MODE_PRIVATE).edit()
+                .putBoolean(Prefs.KEY_MIC_ENABLED, false).apply();
+        RecordingState.setMicEnabled(false);
+        AppLogger.w(TAG, message);
+        showToast(message);
+    }
+
+    /**
+     * 内部音声とマイク音声を同じ長さだけ読み出し、足し合わせてエンコーダーの入力バッファに入れる。
+     *
+     * @return 入力バッファに入れたバイト数。失敗した場合は負の値
+     */
+    private int readMixedAudio(AudioRecord playback, ByteBuffer inputBuffer) {
+        int chunkBytes = Math.min(inputBuffer.capacity(), AUDIO_MIX_CHUNK_BYTES);
+        int frames = chunkBytes / 4; // ステレオ16bit: 1フレーム=4バイト
+        if (frames <= 0) return -1;
+        if (playbackShorts == null || playbackShorts.length < frames * 2) {
+            playbackShorts = new short[frames * 2];
+        }
+        if (micShorts == null || micShorts.length < frames) {
+            micShorts = new short[frames];
+        }
+
+        // 内部音声(データが溜まるまで待つ)
+        int readShorts = playback.read(playbackShorts, 0, frames * 2);
+        if (readShorts <= 0) return readShorts;
+        int readFrames = readShorts / 2;
+
+        // マイク(モノラル)。同じフレーム数だけ読む
+        int micFrames = micRecord.read(micShorts, 0, readFrames);
+        if (micFrames < 0) {
+            // マイクだけが失敗した場合は、マイクをOFFにして録画は続ける
+            forceMicOff("マイクの読み出しでエラーが発生したため、マイクをOFFにしました");
+            micFrames = 0;
+        }
+        AudioMixer.mixMonoIntoStereo(playbackShorts, readFrames, micShorts, micFrames);
+
+        inputBuffer.clear();
+        inputBuffer.order(ByteOrder.LITTLE_ENDIAN);
+        inputBuffer.asShortBuffer().put(playbackShorts, 0, readFrames * 2);
+        return readFrames * 4;
     }
 
     private void setupAudioCapture(MediaProjection projection) {
@@ -717,6 +935,7 @@ public class ScreenRecordService extends Service {
 
     private void stopSelfCleanly() {
         isRecording = false;
+        RecordingState.setRecording(false, 0);
         try {
             if (virtualDisplay != null) virtualDisplay.release();
             // 音声スレッドが AudioRecord.read で待っていると、エンコーダーの停止後に
@@ -739,6 +958,11 @@ public class ScreenRecordService extends Service {
             }
             if (videoThread != null) {
                 videoThread.quitSafely();
+            }
+            if (audioHandler != null) {
+                // マイクのAudioRecordは音声スレッドが持っているので、そのスレッドに解放を依頼する
+                // (quitSafely は、すでに積まれた処理を実行してから終了する)
+                audioHandler.post(this::releaseMicRecord);
             }
             if (audioThread != null) {
                 audioThread.quitSafely();

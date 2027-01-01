@@ -40,6 +40,27 @@ public class AppLogger {
             dir = context.getFilesDir();
         }
         logFile = new File(dir, LOG_FILE_NAME);
+        installCrashLogger();
+    }
+
+    /**
+     * アプリがクラッシュしたとき、その原因(スタックトレース)をログファイルに残す。
+     * 次回起動後に「ログを共有」で確認できる(PCやLogcatがなくても原因を調べられる)。
+     * 元のクラッシュ処理(システムのダイアログ表示など)は、そのまま実行する。
+     */
+    private static void installCrashLogger() {
+        final Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> {
+            try {
+                writeToFile("E", "CRASH",
+                        "未捕捉の例外でアプリが終了します(スレッド: " + thread.getName() + ")", throwable);
+            } catch (Throwable ignored) {
+                // ログの書き込みに失敗しても、元のクラッシュ処理は必ず続ける
+            }
+            if (previous != null) {
+                previous.uncaughtException(thread, throwable);
+            }
+        });
     }
 
     public static void i(String tag, String message) {
