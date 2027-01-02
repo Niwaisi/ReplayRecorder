@@ -84,12 +84,17 @@ public class ScreenRecordService extends Service {
     // 内部音声とマイクを同じ長さずつ読むので、長すぎると待ち時間が増える。
     private static final int AUDIO_MIX_CHUNK_BYTES = 4096;
 
+    // 保存に失敗した場合(一部しか書けなかった場合を含む)の再試行。
+    // 最初の1回を含めて、最大 MAX_SAVE_ATTEMPTS 回まで試す。
+    private static final int MAX_SAVE_ATTEMPTS = 5;
+    private static final long SAVE_RETRY_DELAY_MS = 1000;
+
     // リプレイバッファはメモリに保持する。Javaヒープの上限(端末ごとに決まっていて、
     // 512MBの端末が多い)に縛られないよう、ヒープの外(SharedMemory)に置く。
     // これはその保持上限(1GiB)。確保できない場合は、小さくして再試行する。
     // 確保できた実際の上限は、録画開始時のログ(`設定:` の行の bufferCap)で確認できる。
     // 実際に使う物理メモリ(RAM)は最大でこの値の分だけ増える点に注意。
-    private static final long MAX_BUFFER_BYTES = 2048L * 1024 * 1024; // 2GiB
+    private static final long MAX_BUFFER_BYTES = 1024L * 1024 * 1024; // 1GiB
 
     // 映像のフレームレートは固定しない(可変フレームレート)。
     // 画面が更新されたときだけフレームが届き、そのタイムスタンプのまま保存する。
@@ -776,33 +781,59 @@ public class ScreenRecordService extends Service {
             stopSelf(); // 録画していないのにサービスだけ残らないようにする
             return;
         }
-        saveExecutor.execute(() -> {
-            try {
-                writeReplayToFile();
-            } catch (Exception e) {
-                AppLogger.e(TAG, "リプレイの保存に失敗しました", e);
-            }
-        });
+        saveExecutor.execute(this::saveWithRetry);
     }
 
-    private void writeReplayToFile() throws IOException {
+    /**
+     * 保存を、最大 MAX_SAVE_ATTEMPTS 回まで試す。
+     * 失敗した回は、途中まで書いたファイルを消してから、少し待ってやり直す。
+     * 全て失敗した場合は、画面に「保存できませんでした」を表示する。
+     */
+    private void saveWithRetry() {
+        String location = Retry.run(
+                MAX_SAVE_ATTEMPTS,
+                SAVE_RETRY_DELAY_MS,
+                // 録画が止まった(バッファが解放された)ら、残りの試行はしない
+                () -> isRecording && ringBuffer != null,
+                this::saveOnce,
+                (attempt, max, e) -> AppLogger.e(TAG,
+                        "保存に失敗しました(" + attempt + "/" + max + "回目)", e));
+
+        if (location != null) {
+            AppLogger.i(TAG, "リプレイを保存しました: " + location);
+            notifySaved(location);
+            return;
+        }
+
+        AppLogger.e(TAG, "保存できませんでした(最大" + MAX_SAVE_ATTEMPTS + "回まで試しましたが、保存を完了できませんでした)");
+        showToast("保存できませんでした");
+        notifySaveFailed();
+    }
+
+    /**
+     * 1回分の保存。成功したら保存先の説明を返す。
+     * 失敗した場合は例外を投げる(その場合、途中まで書いたファイルは削除済み)。
+     */
+    private String saveOnce() throws IOException {
         MediaFormat vFormat = videoFormat;
         if (vFormat == null) {
-            AppLogger.w(TAG, "映像フォーマットが未確定のため保存できません(数秒待ってから再試行してください)");
-            return;
+            throw new IOException("映像フォーマットが未確定です(録画を始めた直後です)");
         }
-
-        // 保存中にバッファが更新されても影響を受けないよう、ある時点の内容を固定して読み出す
-        try (OffHeapRingBuffer.Snapshot snapshot = ringBuffer.snapshot()) {
-            writeSnapshotToFile(snapshot, vFormat);
+        OffHeapRingBuffer buffer = ringBuffer;
+        if (buffer == null) {
+            throw new IOException("録画バッファがありません");
+        }
+        // 毎回新しいスナップショットを取る(前回の失敗がバッファの上書きだった場合にも対応できる)
+        try (OffHeapRingBuffer.Snapshot snapshot = buffer.snapshot()) {
+            return writeSnapshotToFile(snapshot, vFormat);
         }
     }
 
-    private void writeSnapshotToFile(OffHeapRingBuffer.Snapshot snapshot, MediaFormat vFormat)
+    /** スナップショットの内容を1本のmp4に書き出し、保存先の説明を返す。失敗時は例外(途中のファイルは削除) */
+    private String writeSnapshotToFile(OffHeapRingBuffer.Snapshot snapshot, MediaFormat vFormat)
             throws IOException {
         if (snapshot.frames.isEmpty()) {
-            AppLogger.w(TAG, "バッファが空です");
-            return;
+            throw new IOException("バッファが空です");
         }
 
         // 直近の映像キーフレームを探し、それより前は捨てる
@@ -816,64 +847,67 @@ public class ScreenRecordService extends Service {
             }
         }
         if (firstKeyFrameIndex == -1) {
-            AppLogger.w(TAG, "キーフレームが見つかりません");
-            return;
+            throw new IOException("キーフレームが見つかりません");
         }
 
         long startTimeUs = snapshot.frames.get(firstKeyFrameIndex).presentationTimeUs;
         String fileName = generateFileName();
 
-        // ユーザーが保存先フォルダを選択済みなら、そこ(SAF)に書き込む。
-        // 未選択、または書き込み失敗時はアプリ専用フォルダにフォールバックする。
         ParcelFileDescriptor pfd = null;
-        MediaMuxer muxer;
-        String savedLocationDescription;
-
-        String treeUriString = getSharedPreferences(Prefs.NAME, MODE_PRIVATE)
-                .getString(Prefs.KEY_SAVE_TREE_URI, null);
-
-        if (treeUriString != null) {
-            try {
-                Uri treeUri = Uri.parse(treeUriString);
-                String docId = DocumentsContract.getTreeDocumentId(treeUri);
-                Uri dirUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
-                Uri newFileUri = DocumentsContract.createDocument(
-                        getContentResolver(), dirUri, "video/mp4", fileName);
-                if (newFileUri == null) {
-                    throw new IOException("ファイルの作成に失敗しました");
-                }
-
-                pfd = getContentResolver().openFileDescriptor(newFileUri, "rw");
-                if (pfd == null) {
-                    throw new IOException("ファイルディスクリプタの取得に失敗しました");
-                }
-
-                muxer = new MediaMuxer(pfd.getFileDescriptor(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
-                savedLocationDescription = fileName;
-            } catch (Exception e) {
-                AppLogger.e(TAG, "指定フォルダへの保存に失敗したため、アプリ専用フォルダに保存します", e);
-                if (pfd != null) {
-                    pfd.close();
-                    pfd = null;
-                }
-                File fallbackFile = createOutputFile(fileName);
-                muxer = new MediaMuxer(fallbackFile.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
-                savedLocationDescription = fallbackFile.getAbsolutePath();
-            }
-        } else {
-            File file = createOutputFile(fileName);
-            muxer = new MediaMuxer(file.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
-            savedLocationDescription = file.getAbsolutePath();
-        }
-
-        int videoTrackIndex = muxer.addTrack(vFormat);
-        MediaFormat aFormat = audioFormat;
-        int audioTrackIndex = (aFormat != null) ? muxer.addTrack(aFormat) : -1;
-
-        muxer.start();
-
+        MediaMuxer muxer = null;
+        Uri createdDocUri = null;  // 保存先フォルダ(SAF)に作ったファイル(失敗時の削除用)
+        File createdFile = null;   // アプリ専用フォルダに作ったファイル(失敗時の削除用)
+        String savedLocationDescription = null;
         boolean completed = false;
+
         try {
+            // ユーザーが保存先フォルダを選択済みなら、そこ(SAF)に書き込む。
+            // 未選択、または開けなかった場合はアプリ専用フォルダにフォールバックする。
+            String treeUriString = getSharedPreferences(Prefs.NAME, MODE_PRIVATE)
+                    .getString(Prefs.KEY_SAVE_TREE_URI, null);
+
+            if (treeUriString != null) {
+                try {
+                    Uri treeUri = Uri.parse(treeUriString);
+                    String docId = DocumentsContract.getTreeDocumentId(treeUri);
+                    Uri dirUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                    createdDocUri = DocumentsContract.createDocument(
+                            getContentResolver(), dirUri, "video/mp4", fileName);
+                    if (createdDocUri == null) {
+                        throw new IOException("ファイルの作成に失敗しました");
+                    }
+
+                    pfd = getContentResolver().openFileDescriptor(createdDocUri, "rw");
+                    if (pfd == null) {
+                        throw new IOException("ファイルディスクリプタの取得に失敗しました");
+                    }
+
+                    muxer = new MediaMuxer(pfd.getFileDescriptor(),
+                            MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+                    savedLocationDescription = fileName;
+                } catch (Exception e) {
+                    AppLogger.e(TAG, "指定フォルダへの保存に失敗したため、アプリ専用フォルダに保存します", e);
+                    closeQuietly(pfd);
+                    pfd = null;
+                    deleteDocumentQuietly(createdDocUri);
+                    createdDocUri = null;
+                    muxer = null;
+                }
+            }
+
+            if (muxer == null) {
+                createdFile = createOutputFile(fileName);
+                muxer = new MediaMuxer(createdFile.getAbsolutePath(),
+                        MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+                savedLocationDescription = createdFile.getAbsolutePath();
+            }
+
+            int videoTrackIndex = muxer.addTrack(vFormat);
+            MediaFormat aFormat = audioFormat;
+            int audioTrackIndex = (aFormat != null) ? muxer.addTrack(aFormat) : -1;
+
+            muxer.start();
+
             MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
             for (OffHeapRingBuffer.FrameRef frame : snapshot.frames) {
                 if (frame.presentationTimeUs < startTimeUs) continue;
@@ -891,26 +925,48 @@ public class ScreenRecordService extends Service {
                 bufferInfo.set(0, frame.size, frame.presentationTimeUs - startTimeUs, frame.flags);
                 muxer.writeSampleData(trackIndex, byteBuffer, bufferInfo);
             }
+
             muxer.stop();
             completed = true;
+            return savedLocationDescription;
         } finally {
-            // 途中で失敗しても、muxerとファイルを必ず閉じる
-            try {
-                muxer.release();
-            } catch (RuntimeException e) {
-                AppLogger.w(TAG, "muxerの解放に失敗しました: " + e);
+            // 成功・失敗にかかわらず、muxerとファイルを必ず閉じる
+            if (muxer != null) {
+                try {
+                    muxer.release();
+                } catch (RuntimeException e) {
+                    AppLogger.w(TAG, "muxerの解放に失敗しました: " + e);
+                }
             }
-            if (pfd != null) {
-                pfd.close();
-            }
+            closeQuietly(pfd);
+
+            // 途中までしか書けていない動画は再生できないので、消してから再試行する
             if (!completed) {
-                AppLogger.w(TAG, "保存に失敗したため、途中までのファイルが残っている可能性があります: "
-                        + savedLocationDescription);
+                AppLogger.w(TAG, "途中までのファイルを削除します");
+                deleteDocumentQuietly(createdDocUri);
+                if (createdFile != null && createdFile.exists() && !createdFile.delete()) {
+                    AppLogger.w(TAG, "途中のファイルを削除できませんでした: " + createdFile);
+                }
             }
         }
+    }
 
-        AppLogger.i(TAG, "リプレイを保存しました: " + savedLocationDescription);
-        notifySaved(savedLocationDescription);
+    private void closeQuietly(ParcelFileDescriptor pfd) {
+        if (pfd == null) return;
+        try {
+            pfd.close();
+        } catch (IOException e) {
+            AppLogger.w(TAG, "ファイルを閉じる際にエラーが発生しました: " + e);
+        }
+    }
+
+    private void deleteDocumentQuietly(Uri documentUri) {
+        if (documentUri == null) return;
+        try {
+            DocumentsContract.deleteDocument(getContentResolver(), documentUri);
+        } catch (Exception e) {
+            AppLogger.w(TAG, "途中のファイルを削除できませんでした: " + e);
+        }
     }
 
     private String generateFileName() {
@@ -924,9 +980,18 @@ public class ScreenRecordService extends Service {
     }
 
     private void notifySaved(String location) {
-        Notification notification = buildNotification("保存しました: " + location);
+        updateNotification("保存しました: " + location);
+    }
+
+    private void notifySaveFailed() {
+        updateNotification("保存できませんでした");
+    }
+
+    /** 録画中の通知の文面を更新する(録画が止まった後に通知だけ残らないよう、録画中のみ) */
+    private void updateNotification(String text) {
+        if (!isRecording) return;
         NotificationManager nm = getSystemService(NotificationManager.class);
-        nm.notify(NOTIFICATION_ID, notification);
+        nm.notify(NOTIFICATION_ID, buildNotification(text));
     }
 
     // ---------------------------------------------------------------------
